@@ -73,6 +73,8 @@ score, and reason. To test live detection with a recording, choose **OBS Virtual
 | Sit up | After 1.25 seconds of corrected posture, the glow opens back out over about 1.5 seconds. |
 | Leave the frame while it is warning | The cover clears when nobody is detected. |
 | Are on a video call (FaceTime, Teams, WebRTC in the browser) | Only a faint edge glow, it never blocks. |
+
+The cover's glass bubble shows live video only when Postura recognizes the enrolled face. The video updates in place while the bubble and cover controls fade smoothly.
 | Disagree with it | Press **Ctrl-Opt-Cmd-G** to label your posture, or use an available reset to pause the challenge for two minutes. |
 
 <img src=".github/assets/cover.svg" alt="Illustration of the posture cover and feedback button" width="100%">
@@ -92,9 +94,9 @@ than 22°, shoulders tilted more than 16°. The UI is in English, or Spanish whe
 ## Require glasses
 
 Turn on **Require glasses** in Settings and record one live sample **With glasses** and one **Without glasses**.
-Once both examples are ready, Postura compares the live camera view with both sets of examples. Consistently
-missing glasses can gradually cover the display. The glasses check is off by default. Postura saves numerical
-examples on this Mac.
+Once both examples are ready, Postura compares the live camera view with both sets of examples. After about 1.5
+seconds of sustained evidence that your glasses are off, the cover starts moving in. The glasses check is off by
+default. Postura saves numerical examples on this Mac.
 
 ## How it works
 

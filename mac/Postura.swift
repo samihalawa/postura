@@ -54,9 +54,12 @@ struct CoverTiming {
 
     enum Motion: Equatable { case fill, hold, drain }
 
-    mutating func observe(hide: Bool, at now: Date, covering: Bool) {
+    mutating func observe(hide: Bool, at now: Date, covering: Bool, ready: Bool = false) {
         if hide {
             if qualifyingSince == nil { qualifyingSince = now }
+            if ready, let since = qualifyingSince {
+                qualifyingSince = min(since, now.addingTimeInterval(-Self.dwell))
+            }
             clearSince = nil
         } else {
             if !covering { qualifyingSince = nil }
@@ -78,6 +81,25 @@ struct CoverTiming {
     static func visualLevel(_ progress: Double) -> Double {
         // Ease both ends of the transition while preserving its elapsed time.
         progress * progress * (3 - 2 * progress)
+    }
+}
+
+struct GlassesEvidence {
+    static let dwell = 1.5
+    private var started: Date?
+    private var lastSupporting: Date?
+    var gathering: Bool { started != nil }
+
+    mutating func observe(_ score: Double?, at now: Date) -> Bool {
+        guard let score, score > RELEASE else { self = Self(); return false }
+        if score >= BLOCK, started == nil { started = now }
+        guard let started else { return false }
+        if score >= 0.52 { lastSupporting = now }
+        guard let lastSupporting, now.timeIntervalSince(lastSupporting) <= 0.5 else {
+            self = Self()
+            return false
+        }
+        return score >= 0.52 && now.timeIntervalSince(started) >= Self.dwell
     }
 }
 
@@ -171,7 +193,7 @@ final class Line: NSView {
         CATransaction.begin(); CATransaction.setDisableActions(true)
         label.contentsScale = window?.backingScaleFactor ?? 2
         label.string = NSAttributedString(string: s, attributes: [.font: font, .foregroundColor: color])
-        if !text.isEmpty { let x = CATransition(); x.type = .fade; x.duration = 1.8; x.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut); label.add(x, forKey: "swap") }
+        if !text.isEmpty { let x = CATransition(); x.type = .fade; x.duration = 0.28; x.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut); label.add(x, forKey: "swap") }
         CATransaction.commit(); text = s
     }
 }
@@ -188,6 +210,7 @@ final class Silhouette {
     private let queue = DispatchQueue(label: "postura.shape", qos: .userInitiated), lock = NSLock()
     private var busy = false, epoch = 0
     private var latest: (image: CGImage, captured: CFTimeInterval)?
+    private var steadyCrop: SIMD3<Float>?
     private lazy var context = CIContext(options: [.cacheIntermediates: false])
     private let request: VNGeneratePersonSegmentationRequest = {
         let request = VNGeneratePersonSegmentationRequest()
@@ -200,6 +223,7 @@ final class Silhouette {
         lock.lock(); defer { lock.unlock() }
         if busy || latest != nil { epoch += 1 }
         latest = nil
+        steadyCrop = nil
     }
 
     func feed(_ frame: CVPixelBuffer, crop: SIMD3<Float>) {
@@ -208,13 +232,15 @@ final class Silhouette {
         busy = true
         let ticket = epoch
         let captured = CACurrentMediaTime()
+        let easedCrop = steadyCrop.map { $0 + (crop - $0) * 0.42 } ?? crop
+        steadyCrop = easedCrop
         lock.unlock()
         queue.async { [self] in
-            let image = autoreleasepool { portrait(frame, crop: crop) }
+            let image = autoreleasepool { portrait(frame, crop: easedCrop) }
             lock.lock(); defer { lock.unlock() }
             busy = false
             guard ticket == epoch else { return }
-            latest = image.map { ($0, captured) }
+            if let image { latest = (image, captured) }
         }
     }
 
@@ -242,7 +268,7 @@ final class Silhouette {
 
     func image() -> CGImage? {
         lock.lock(); defer { lock.unlock() }
-        guard let latest, CACurrentMediaTime() - latest.captured < 0.75 else { return nil }
+        guard let latest, CACurrentMediaTime() - latest.captured < 1.15 else { return nil }
         return latest.image
     }
 }
@@ -357,7 +383,7 @@ final class GlassPortrait {
 
     init(frame: CGRect, scale: CGFloat) {
         layer.frame = frame
-        layer.isHidden = true
+        layer.opacity = 0
         let bounds = layer.bounds
         let path = Self.outline(in: bounds.insetBy(dx: 9, dy: 9))
         let glass = CALayer()
@@ -385,6 +411,7 @@ final class GlassPortrait {
         video.contentsGravity = .resizeAspect
         video.minificationFilter = .trilinear
         video.transform = CATransform3DMakeScale(-1, 1, 1)
+        video.actions = ["contents": NSNull()]
         let lowerFade = CAGradientLayer()
         lowerFade.frame = video.bounds
         lowerFade.startPoint = CGPoint(x: 0.5, y: 0)
@@ -459,19 +486,17 @@ final class GlassPortrait {
 
     func show(_ image: CGImage?) {
         guard displayedImage !== image else { return }
-        let appearing = displayedImage == nil
+        let changedVisibility = (displayedImage == nil) != (image == nil)
         displayedImage = image
         video.contents = image
-        layer.isHidden = image == nil
-        if image == nil { layer.removeAnimation(forKey: "appear") }
-        if appearing, image != nil {
-            let appear = CABasicAnimation(keyPath: "opacity")
-            appear.fromValue = 0
-            appear.toValue = 1
-            appear.duration = 0.36
-            appear.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-            layer.add(appear, forKey: "appear")
-        }
+        guard changedVisibility else { return }
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = layer.presentation()?.opacity ?? layer.opacity
+        layer.opacity = image == nil ? 0 : 1
+        fade.toValue = layer.opacity
+        fade.duration = image == nil ? 0.22 : 0.28
+        fade.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        layer.add(fade, forKey: "visibility")
     }
 }
 
@@ -576,14 +601,16 @@ final class Liquid {
     /// The message fades in once, top to bottom, and out together.
     func reveal(_ on: Bool) {
         guard on != shown else { return }; shown = on
-        for (i, v) in [clock, date, title, why, foot].enumerated() { fade(v, on, delay: on ? 0.25 * Double(i) : 0, duration: on ? 2.0 : 0.4) }
-        if let surface = buttonSurface { fade(surface, on && button.isEnabled, delay: 0, duration: on ? 0.45 : 0.25) }
+        for (i, v) in [clock, date, title, why, foot].enumerated() {
+            fade(v, on, delay: on ? 0.045 * Double(i) : 0, duration: on ? 0.36 : 0.22)
+        }
+        if let surface = buttonSurface { fade(surface, on && button.isEnabled, delay: 0, duration: on ? 0.32 : 0.22) }
     }
     func draw(level: Double, t: Double, image: CGImage?) {
         if t - lastShuffle > 9 { shuffle(t) }
         let bw = size.width, bh = size.height, short = min(bw, bh)
-        let ease = CGFloat(min(1, max(0, level))), breathe = CGFloat(0.5 + 0.5 * sin(0.55 * t))
-        let locked = CGFloat(min(1, max(0, (level - 0.88) / 0.12)))
+        let ease = CGFloat(CoverTiming.visualLevel(level)), breathe = CGFloat(0.5 + 0.5 * sin(0.55 * t))
+        let locked = CGFloat(min(1, max(0, (Double(ease) - 0.88) / 0.12)))
         let fade = CGFloat(CoverTiming.visualLevel(min(1, level / 0.24)))                                                     // everything eases in from nothing and back out
         let soft = 30 + 110 * ease                                                   // feather radius grows as the light moves in
         let d = ease * (short / 2 + 1.15 * soft)                                     // how far the front has travelled; closes only at the end
@@ -605,7 +632,7 @@ final class Liquid {
             lastFrost = t
             drawFrost(p)
         }
-        if main { portrait.show(shown ? image : nil) }
+        if main { portrait.show(image) }
         CATransaction.commit()
         glow.render(p)
         if t - lastClock > 1 { lastClock = t; let today = Date(); date.set(dayFmt.string(from: today)); clock.set(timeFmt.string(from: today)) }
@@ -1082,10 +1109,11 @@ final class Guard: NSObject, NSApplicationDelegate {
     let receiver = CameraReceiver(), videoOutput = AVCaptureVideoDataOutput()
     var lastFrame = Date.distantPast, lastProcessed = Date.distantPast, lastSampleAt = Date.distantPast
     var pBar = 0.0
-    var level = 0.0, blocked = false, releasing = false, lastAnim = Date(), t0 = Date()
+    var level = 0.0, blocked = false, releasing = false, lastAnim = CACurrentMediaTime(), t0 = Date()
     var present = false, reason = "", reasonKind = "", note = "", noteUntil = Date.distantPast, lastSample: [String: Any] = [:]
     var cameraName = ""
     var coverTiming = CoverTiming()
+    private var glassesEvidence = GlassesEvidence()
     var lastCameraRestart = Date.distantPast
     var camera = true, inCall = false, locked = false, poweringOff = false
     private var ownerPreviewVisible = false
@@ -1103,8 +1131,8 @@ final class Guard: NSObject, NSApplicationDelegate {
 
     private func updateCameraSampling() {
         cameraStateLock.lock()
-        cameraInterval = level == 0 && pBar < RELEASE ? 0.4 : 0.16
-        requestPortrait = level >= 0.95
+        cameraInterval = level == 0 && pBar < RELEASE && !glassesEvidence.gathering ? 0.4 : 0.16
+        requestPortrait = level >= 0.55 && !releasing
         suspendAnalysis = rest != nil
         cameraStateLock.unlock()
     }
@@ -1129,7 +1157,9 @@ final class Guard: NSObject, NSApplicationDelegate {
         eye.onSample = { s, frame in
             DispatchQueue.main.async {
                 if let frame {
-                    if self.blocked, let crop = s["ownerCrop"] as? [Double], crop.count == 3,
+                    if self.level >= 0.55, !self.releasing, s["person"] as? Bool == true,
+                       s["postureUnjudged"] as? String != "far",
+                       let crop = s["ownerCrop"] as? [Double], crop.count == 3,
                        crop.allSatisfy({ $0.isFinite && (0...1).contains($0) }) {
                         silhouette.feed(frame, crop: SIMD3(Float(crop[0]), Float(crop[1]), Float(crop[2])))
                     } else {
@@ -1271,6 +1301,7 @@ final class Guard: NSObject, NSApplicationDelegate {
         guard rest == nil else { return }
         reset(why)
         coverTiming = CoverTiming()
+        glassesEvidence = GlassesEvidence()
         present = false; releasing = false; level = 0
         reason = ""; reasonKind = ""; message = nil
         if blocked { setBlocked(false) }
@@ -1293,6 +1324,7 @@ final class Guard: NSObject, NSApplicationDelegate {
         if locked {
             reset("posture correction")
             coverTiming = CoverTiming()
+            glassesEvidence = GlassesEvidence()
             return
         }
         let rules = ChallengeRules.shared
@@ -1302,18 +1334,19 @@ final class Guard: NSObject, NSApplicationDelegate {
         let glassesScore = glassesEnabled ? (s["glassesScore"] as? NSNumber)?.doubleValue ?? 0 : 0
         let judged = (postureEnabled || glassesEnabled) && (s["face"] as? Bool) == true && (s["kind"] as? String) != "unjudged"
         let score = judged ? max(postureScore, glassesScore) : 0
+        let glassesReady = glassesEvidence.observe(judged && glassesEnabled ? glassesScore : nil, at: now)
         pBar += (1 - exp(-dt / 1.2)) * (score - pBar)
 
         // Ambiguous posture can never start a cover. Once full, wait for a
         // clearly corrected posture or an empty frame before uncovering.
-        let shouldCover = score >= BLOCK || (blocked && ((postureEnabled || glassesEnabled) && !judged || score > RELEASE))
-        if !releasing { coverTiming.observe(hide: shouldCover, at: now, covering: level > 0) }
-        if score >= BLOCK {
+        let shouldCover = glassesReady || score >= BLOCK || (blocked && ((postureEnabled || glassesEnabled) && !judged || score > RELEASE))
+        if !releasing { coverTiming.observe(hide: shouldCover, at: now, covering: level > 0, ready: glassesReady) }
+        if judged && (score >= BLOCK || glassesReady) {
             let posture = s["postureWhy"] as? String ?? ""
             let glasses = s["glassesWhy"] as? String ?? ""
-            if postureScore >= BLOCK && glassesScore >= BLOCK {
+            if postureScore >= BLOCK && (glassesScore >= BLOCK || glassesReady) {
                 reason = [posture, glasses].joined(separator: " · "); reasonKind = "both"
-            } else if glassesScore >= BLOCK {
+            } else if glassesScore >= BLOCK || glassesReady {
                 reason = glasses; reasonKind = s["glassesKind"] as? String ?? "glasses"
             } else {
                 reason = posture; reasonKind = ""
@@ -1332,7 +1365,9 @@ final class Guard: NSObject, NSApplicationDelegate {
 
     // MARK: liquid level 0..1, 30 times a second
     func animate() {
-        let now = Date(), dt = min(0.1, max(0, now.timeIntervalSince(lastAnim))); lastAnim = now
+        let now = Date(), animationTime = CACurrentMediaTime()
+        let dt = min(0.2, max(0, animationTime - lastAnim))
+        lastAnim = animationTime
         beatLock.lock(); beat = ProcessInfo.processInfo.systemUptime; beatLock.unlock()
         if let rest {
             if rest.remaining(now: now) > 0 { return }
@@ -1362,9 +1397,8 @@ final class Guard: NSObject, NSApplicationDelegate {
         }
         let t = now.timeIntervalSince(t0)
         let image = blocked ? silhouette.image() : nil
-        let visualLevel = CoverTiming.visualLevel(level)
-        for l in liquids { l.draw(level: visualLevel, t: t, image: image) }
-        ownerPreviewVisible = image != nil && liquids.contains { $0.main && !$0.portrait.layer.isHidden }
+        for l in liquids { l.draw(level: level, t: t, image: image) }
+        ownerPreviewVisible = image != nil && liquids.contains { $0.main }
     }
     func dropLiquids() { liquids.forEach { $0.win.orderOut(nil) }; liquids = [] }
     func setBlocked(_ on: Bool) {
